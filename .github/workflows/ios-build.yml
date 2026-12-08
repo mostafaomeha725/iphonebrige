@@ -1,0 +1,139 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'lib/**'
+      - 'ios/**'
+      - 'pubspec.yaml'
+      - '.github/workflows/ios-build.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build configuration (release or debug)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      signing_mode:
+        description: 'Signing mode (unsigned for Sideloadly/AltStore, signed for Apple Developer)'
+        required: true
+        default: 'unsigned'
+        type: choice
+        options:
+          - unsigned
+          - signed
+
+jobs:
+  build-ios:
+    name: Build iOS IPA (${{ inputs.build_mode || 'release' }} / ${{ inputs.signing_mode || 'unsigned' }})
+    runs-on: macos-15
+
+    env:
+      BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+      SIGNING_MODE: ${{ inputs.signing_mode || 'unsigned' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Print Flutter & Xcode versions
+        run: |
+          flutter --version
+          xcodebuild -version
+          pod --version
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Run Flutter analyzer
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Install CocoaPods dependencies
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Build Unsigned iOS App & Package IPA
+        if: env.SIGNING_MODE == 'unsigned'
+        run: |
+          if [ "$BUILD_MODE" = "debug" ]; then
+            flutter build ios --debug --no-codesign
+          else
+            flutter build ios --release --no-codesign
+          fi
+
+          mkdir -p build/ios/ipa/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/Runner.app
+          cd build/ios/ipa
+          zip -qr "PhoneBridge-${BUILD_MODE}-unsigned.ipa" Payload
+          ls -lh "PhoneBridge-${BUILD_MODE}-unsigned.ipa"
+
+      - name: Import Apple Signing Certificate & Provisioning Profile
+        if: env.SIGNING_MODE == 'signed'
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROVISION_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "$P12_BASE64" ] || [ -z "$P12_PASSWORD" ] || [ -z "$PROVISION_BASE64" ] || [ -z "$KEYCHAIN_PASS" ]; then
+            echo "::error::Missing required Apple signing secrets. Set APPLE_CERTIFICATE_P12_BASE64, APPLE_CERTIFICATE_PASSWORD, APPLE_PROVISIONING_PROFILE_BASE64, and KEYCHAIN_PASSWORD."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          P12_PATH=$RUNNER_TEMP/certificate.p12
+          PP_PATH=$RUNNER_TEMP/profile.mobileprovision
+
+          echo -n "$P12_BASE64" | base64 --decode -o "$P12_PATH"
+          echo -n "$PROVISION_BASE64" | base64 --decode -o "$PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          UUID=$(security cms -D -i "$PP_PATH" | plutil -extract UUID raw -)
+          cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$UUID".mobileprovision
+
+      - name: Build Signed IPA
+        if: env.SIGNING_MODE == 'signed'
+        run: |
+          if [ "$BUILD_MODE" = "debug" ]; then
+            flutter build ipa --debug
+          else
+            flutter build ipa --release
+          fi
+          mkdir -p build/ios/ipa-out
+          cp build/ios/ipa/*.ipa "build/ios/ipa-out/PhoneBridge-${BUILD_MODE}-signed.ipa"
+
+      - name: Cleanup Keychain & Signing Files
+        if: always() && env.SIGNING_MODE == 'signed'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/profile.mobileprovision"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneBridge-iOS-${{ env.BUILD_MODE }}-${{ env.SIGNING_MODE }}
+          path: |
+            build/ios/ipa/PhoneBridge-*.ipa
+            build/ios/ipa-out/PhoneBridge-*.ipa
+          if-no-files-found: error
